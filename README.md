@@ -129,6 +129,52 @@ clock skew). SeaweedFS keeps every bucket in its own collection and grows
 several volumes per collection at once, so leave enough free volume slots
 (`weed volume -max`) for each bucket or PUTs fail with "No writable volumes".
 
+## Writing blocks
+
+Reads are public; writes are not. Every request other than GET, HEAD and
+OPTIONS (block and genesis PUTs, `/v2/ledger/sync` POST/DELETE) answers
+`403 {"message":"writes are accepted from localhost only"}` unless its TCP
+peer is `127.0.0.0/8` or `::1`. Only the socket peer counts; forwarded headers
+(`X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`, `Forwarded`) are ignored,
+and the access log's `remote` is the socket peer (`x-forwarded-for` is logged
+apart). The exporter must therefore run on the same host and target
+`http://127.0.0.1:<port>` or `http://localhost:<port>`. A reverse proxy on the
+same host must reach blocksrv on a non-loopback address (e.g. the host's
+public name), or every request it forwards would count as local.
+
+`PUT /n2/conduit/blockdata/{round}` accepts a block only as the next round of
+the chain:
+
+| Request | Answer |
+|---|---|
+| round = tip+1, genesis hash = stored genesis, `prev` = certified digest of the tip, certificate for this round | 200, stored |
+| byte-identical copy of a stored round (exporter resend after a restart) | 200, nothing written |
+| no genesis stored yet | 409 |
+| other genesis hash, `prev` mismatch, round above tip+1, a stored round with other content, a missing round below the tip | 409 |
+| no certificate, certificate for another round or without a proposal digest | 400 |
+
+An empty store accepts any first round. The tip's digest is the proposal digest
+of its certificate (`cert.prop.dig`, the block header hash algod certified), so
+the check does not depend on the SDK's header encoding. Vote signatures are not
+checked: that needs the voters' keys, and the follower algod feeding the
+exporter has verified them. `PUT /n2/conduit/genesis` stores the genesis once;
+the same genesis again is a 200 no-op, another one is 409.
+
+The importer below writes through the store in-process and skips these
+checks; it is the only way to fill gaps or backfill.
+
+### Repairing a bad tip
+
+The last round never moves back on its own (`latest.json` only grows, and on
+start the server probes forward from it). To drop rounds above the true tip
+(seaweed backend):
+
+1. Stop the exporter and blocksrv (`docker compose stop blkexport blksrv`).
+2. Delete the bad `blockdata/...` objects (layout above).
+3. Rewrite `<prefix>latest.json` with the true `last-round`, or delete it to
+   make the server rescan the bucket on start.
+4. Start blocksrv, check `GET /v2/status`, then start the exporter.
+
 ## Importing from another blocksrv (migration)
 
 A running instance can mirror blocks from another blocksrv, e.g. to migrate
@@ -159,5 +205,6 @@ yet answer 404 instead of long-polling.
 Error responses follow algod's shape and messages: an unknown round answers
 `404 {"message":"failed to retrieve information from the ledger"}`, a malformed
 round `400 {"message":"Invalid format for parameter round: ..."}`, a storage
-failure 500 with the cause under `data.error`, and a genesis for another
-network `409 {"message":"conflict: ..."}`.
+failure 500 with the cause under `data.error`, a genesis for another
+network or a block that does not extend the tip `409 {"message":"conflict: ..."}`,
+and a write from a non-loopback peer `403`.
