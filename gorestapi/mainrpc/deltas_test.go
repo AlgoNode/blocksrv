@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/algorand/conduit/conduit/data"
@@ -30,6 +31,8 @@ type stubLedger struct {
 	genErr  error
 	last    uint64
 	puts    map[uint64][]byte
+	genInfo *store.GenesisInfo // nil = the default net-v1 genesis
+	noGen   bool               // report no stored genesis
 }
 
 func (s *stubLedger) GetLedgerStateDelta(ctx context.Context, round uint64) ([]byte, io.Closer, error) {
@@ -50,6 +53,13 @@ func (s *stubLedger) PutLedgerBlockData(ctx context.Context, round uint64, bData
 		s.puts = map[uint64][]byte{}
 	}
 	s.puts[round] = bData
+	if s.blocks == nil {
+		s.blocks = map[uint64][]byte{}
+	}
+	s.blocks[round] = bData
+	if round > s.last {
+		s.last = round
+	}
 	return nil
 }
 func (s *stubLedger) HasLedgerBlock(ctx context.Context, round uint64) (bool, error) {
@@ -64,6 +74,12 @@ func (s *stubLedger) GetLedgerGenesis(ctx context.Context) ([]byte, io.Closer, e
 }
 func (s *stubLedger) PutLedgerGenesis(ctx context.Context, gData []byte) error { return s.genErr }
 func (s *stubLedger) GetLedgerGenesisInfo() (store.GenesisInfo, bool) {
+	if s.noGen {
+		return store.GenesisInfo{}, false
+	}
+	if s.genInfo != nil {
+		return *s.genInfo, true
+	}
 	return store.GenesisInfo{ID: "net-v1", Hash: "aGFzaA=="}, true
 }
 func (s *stubLedger) GetLedgerLastBlock() uint64 { return s.last }
@@ -187,32 +203,37 @@ func TestStatus(t *testing.T) {
 }
 
 func TestPutValidation(t *testing.T) {
-	l := &stubLedger{}
+	l := &stubLedger{genInfo: &testGenesis}
 	h := newRouter(t, l)
-	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/6", blockBlob(5)); rec.Code != http.StatusBadRequest {
+	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/6", chainBlob(5, types.Digest{}, testDigest(5))); rec.Code != http.StatusBadRequest {
 		t.Fatalf("round mismatch: %d", rec.Code)
 	}
 	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/5", []byte("garbage")); rec.Code != http.StatusBadRequest {
 		t.Fatalf("garbage: %d", rec.Code)
 	}
-	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/5", blockBlob(5)); rec.Code != 200 || !bytes.Equal(l.puts[5], blockBlob(5)) {
-		t.Fatalf("valid put: %d", rec.Code)
+	b5 := chainBlob(5, types.Digest{}, testDigest(5))
+	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/5", b5); rec.Code != 200 || !bytes.Equal(l.puts[5], b5) {
+		t.Fatalf("valid put: %d %s", rec.Code, rec.Body.String())
 	}
 	l.putErr = errors.New("gateway down")
-	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/5", blockBlob(5)); rec.Code != http.StatusInternalServerError {
+	if rec := do(h, http.MethodPut, "/n2/conduit/blockdata/6", chainBlob(6, testDigest(5), testDigest(6))); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("store error on put: %d", rec.Code)
 	}
 }
 
 func TestGenesisConflictIs409(t *testing.T) {
-	l := &stubLedger{genErr: store.ErrConflict}
+	l := &stubLedger{}
 	h := newRouter(t, l)
 	g := msgpack.Encode(types.Genesis{SchemaID: "v1", Network: "net"})
 	rec := do(h, http.MethodPut, "/n2/conduit/genesis", g)
-	if rec.Code != http.StatusConflict || string(bytes.TrimSpace(rec.Body.Bytes())) != `{"message":"conflict"}` {
+	if rec.Code != http.StatusConflict || !strings.HasPrefix(rec.Body.String(), `{"message":"conflict`) {
 		t.Fatalf("code = %d body = %s, want 409 conflict", rec.Code, rec.Body.String())
 	}
 	if rec := do(h, http.MethodPut, "/n2/conduit/genesis", []byte("garbage")); rec.Code != http.StatusBadRequest {
 		t.Fatalf("garbage genesis: %d", rec.Code)
+	}
+	l.noGen, l.genErr = true, store.ErrConflict // store-level refusal still maps to 409
+	if rec := do(h, http.MethodPut, "/n2/conduit/genesis", g); rec.Code != http.StatusConflict {
+		t.Fatalf("store conflict: %d", rec.Code)
 	}
 }

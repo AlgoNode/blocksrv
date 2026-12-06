@@ -24,7 +24,7 @@ func New(config *koanf.Koanf) (*Server, error) {
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	// No middleware.RealIP: it rewrites RemoteAddr from client-supplied headers.
 	r.Use(middleware.GetHead)
 	// CORS Config
 	r.Use(cors.New(cors.Options{
@@ -49,6 +49,9 @@ func New(config *koanf.Koanf) (*Server, error) {
 		}
 	}
 
+	// After the logger, so refused writes are logged too.
+	r.Use(LoopbackWrites)
+
 	s := &Server{
 		logger: zap.S().With("package", "server"),
 		router: r,
@@ -62,8 +65,9 @@ func New(config *koanf.Koanf) (*Server, error) {
 func (s *Server) ListenAndServe(config *koanf.Koanf) error {
 
 	s.server = &http.Server{
-		Addr:    net.JoinHostPort(config.String("server.host"), config.String("server.port")),
-		Handler: s.router,
+		Addr:        net.JoinHostPort(config.String("server.host"), config.String("server.port")),
+		Handler:     s.router,
+		ConnContext: ConnContext,
 	}
 
 	// Listen

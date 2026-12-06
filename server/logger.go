@@ -59,11 +59,10 @@ func loggerHTTPMiddlewareDefault(logRequestBody bool, disabledEndpoints []string
 				fields = append(fields, zap.ByteString("response", response.Bytes()))
 			}
 
-			// If we have an x-Forwarded-For header, use that for the remote
+			// remote is the socket peer; X-Forwarded-For is client-supplied and logged apart.
+			fields = append(fields, zap.String("remote", remoteAddr(r)))
 			if forwardedFor := r.Header.Get("X-Forwarded-For"); forwardedFor != "" {
-				fields = append(fields, zap.String("remote", forwardedFor))
-			} else {
-				fields = append(fields, zap.String("remote", r.RemoteAddr))
+				fields = append(fields, zap.String("x-forwarded-for", forwardedFor))
 			}
 			zap.L().Info("HTTP Request", fields...)
 		})
@@ -97,11 +96,7 @@ func loggerHTTPMiddlewareStackdriver(logRequestBody bool, disabledEndpoints []st
 
 			next.ServeHTTP(ww, r)
 
-			// If the remote IP is being proxied, use the real IP
-			remoteIP := r.Header.Get("X-Forwarded-For")
-			if remoteIP == "" {
-				remoteIP = r.RemoteAddr
-			}
+			remoteIP := remoteAddr(r)
 
 			fields := []zapcore.Field{
 				zapdriver.HTTP(&zapdriver.HTTPPayload{
@@ -122,6 +117,9 @@ func loggerHTTPMiddlewareStackdriver(logRequestBody bool, disabledEndpoints []st
 			if reqID := r.Context().Value(middleware.RequestIDKey); reqID != nil {
 				fields = append(fields, zap.String("request-id", reqID.(string)))
 			}
+			if forwardedFor := r.Header.Get("X-Forwarded-For"); forwardedFor != "" {
+				fields = append(fields, zap.String("x-forwarded-for", forwardedFor))
+			}
 
 			if logRequestBody {
 				if req, err := httputil.DumpRequest(r, true); err == nil {
@@ -133,4 +131,13 @@ func loggerHTTPMiddlewareStackdriver(logRequestBody bool, disabledEndpoints []st
 			zap.L().Info("HTTP Request", fields...)
 		})
 	}
+}
+
+// remoteAddr returns the socket peer, falling back to r.RemoteAddr when the
+// server did not record it.
+func remoteAddr(r *http.Request) string {
+	if p := PeerAddr(r); p != "" {
+		return p
+	}
+	return r.RemoteAddr
 }

@@ -1,12 +1,14 @@
 package mainrpc
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 
 	"github.com/algonode/blocksrv/server"
+	"github.com/algonode/blocksrv/store"
 	"github.com/algonode/blocksrv/store/blockcodec"
 	"github.com/go-chi/chi/v5"
 )
@@ -208,7 +210,9 @@ func (s *Server) GetLedgerBlockData() http.HandlerFunc {
 	}
 }
 
-// PutLedgerStateDelta stores a raw BlockData blob for a round.
+// PutLedgerStateDelta stores a raw BlockData blob for a round. Only the next
+// round (tip+1) that chains onto the stored tip is accepted; a byte-identical
+// copy of a stored round answers 200 without a write.
 //
 // @ID PutLedgerBlockData
 // @Tags Conduit
@@ -216,7 +220,9 @@ func (s *Server) GetLedgerBlockData() http.HandlerFunc {
 // @Description Store a raw conduit BlockData msgpack blob
 // @Param round path int true "round number" example(1)
 // @Success 200
-// @Failure 400 {object} server.ErrResponse "Invalid blob or round mismatch"
+// @Failure 400 {object} server.ErrResponse "Invalid blob, round mismatch or certificate missing"
+// @Failure 403 {object} server.ErrResponse "Not from localhost"
+// @Failure 409 {object} server.ErrResponse "Not the next round, chain mismatch, or round stored with other content"
 // @Failure 500 {object} server.ErrResponse "Internal Error"
 // @Router /n2/conduit/blockdata/{round} [put]
 func (s *Server) PutLedgerStateDelta() http.HandlerFunc {
@@ -243,7 +249,11 @@ func (s *Server) PutLedgerStateDelta() http.HandlerFunc {
 			return
 		}
 
-		if err := s.dbStore.PutLedgerBlockData(r.Context(), round, bData); err != nil {
+		if err := s.writer.put(r.Context(), round, bData, bd); err != nil {
+			if errors.Is(err, errBadBlock) {
+				server.RenderErrInvalidRequest(w, err)
+				return
+			}
 			renderStoreErr(w, err, errFailedLookingUpLedger)
 			return
 		}
@@ -277,9 +287,10 @@ func (s *Server) GetLedgerGenesis() http.HandlerFunc {
 // @ID PutLedgerGenesis
 // @Tags Conduit
 // @Summary PutLedgerGenesis
-// @Description Store the genesis msgpack blob; a different genesis than the stored one is refused
+// @Description Store the genesis msgpack blob once; the same genesis again is a no-op, a different one is refused
 // @Success 200
 // @Failure 400 {object} server.ErrResponse "Invalid genesis"
+// @Failure 403 {object} server.ErrResponse "Not from localhost"
 // @Failure 409 {object} server.ErrResponse "Genesis mismatch"
 // @Router /n2/conduit/genesis [put]
 func (s *Server) PutLedgerGenesis() http.HandlerFunc {
@@ -291,8 +302,17 @@ func (s *Server) PutLedgerGenesis() http.HandlerFunc {
 			return
 		}
 
-		if _, err := blockcodec.DecodeGenesis(gData); err != nil {
+		info, err := blockcodec.GenesisInfo(gData)
+		if err != nil {
 			server.RenderErrInvalidRequest(w, err)
+			return
+		}
+		if cur, ok := s.dbStore.GetLedgerGenesisInfo(); ok {
+			if cur.Hash != info.Hash {
+				server.RenderErrConflict(w, fmt.Errorf("%w: store already holds genesis %s", store.ErrConflict, cur.ID))
+				return
+			}
+			server.RenderEmptyOK(w) // same genesis: nothing to write
 			return
 		}
 

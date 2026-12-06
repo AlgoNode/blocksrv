@@ -11,6 +11,7 @@ type Server struct {
 	logger  *zap.SugaredLogger
 	router  chi.Router
 	dbStore gorestapi.Ledger
+	writer  *blockWriter
 }
 
 // Setup will setup the API listener
@@ -20,6 +21,7 @@ func Setup(router chi.Router, dbStore gorestapi.Ledger) error {
 		logger:  zap.S().With("package", "rpc"),
 		router:  router,
 		dbStore: dbStore,
+		writer:  &blockWriter{db: dbStore},
 	}
 
 	// customKeyFunc := func(r *http.Request) uint64 {
